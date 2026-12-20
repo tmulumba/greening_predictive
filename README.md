@@ -1,81 +1,44 @@
 # Greening predictive analysis
 
-This repository is for an internship project built around the following question:
+This project asks whether monthly vegetation greenness (NDVI) improves estimates
+of daytime land-surface temperature (LST), beyond season and location, and whether
+that improvement holds in later years and unseen areas. This is a prediction
+comparison, not a causal estimate.
 
-> Among locations with prior evidence of vegetation, does monthly greenness,
-> measured by NDVI, improve land-surface-temperature estimates beyond season and
-> location—and does that improvement hold in later years and unseen areas?
+## Project sequence
 
-The first assignment is about handling the data correctly. It has two parts:
+Follow the notebooks in order; each starts with its scope, inputs, and next step:
 
-1. recreate the supplied 5,000-location reference sample; and
-2. write a data dictionary in your own words.
+1. [Week 1 — build and validate the eligible dataset](notebooks/week_01_data_extraction.ipynb)
+2. [Week 2 — explore training data and trends](notebooks/week_02_training_exploration.ipynb)
+3. [Week 3 — OLS model selection and evaluation](notebooks/week_03_ols_analysis.ipynb)
+4. [Week 4 — XGBoost comparison](notebooks/week_04_xgboost_comparison.ipynb)
+5. [Week 5 — reserved-location evaluation](notebooks/week_05_spatial_holdout.ipynb)
+6. [Week 6 — robustness checks](notebooks/week_06_robustness_checks.ipynb)
+7. [Week 7 — combined later-year and spatial test](notebooks/week_07_combined_test.ipynb)
 
-These tasks come before predictive modelling. They establish that the files have
-been read, sampled, joined, and understood correctly.
+## Source data
 
-## What is supplied
+The private source bundle belongs in `data/source/`. It contains:
 
-The project lead will provide the full source files through a private NYU Box or
-Google Drive link. The link should not be added to this repository.
+- `evergreen_locations.parquet`: one row per pixel, with `pixel_id`, longitude,
+  latitude, and a full-period green-month count;
+- `evergreen_monthly_2013.parquet` through `evergreen_monthly_2024.parquet`:
+  annual pixel-month records with NDVI and LST; and
+- source checksums and a manifest.
 
-The bundle may be supplied as `greening_predictive_source_data_v1.zip`. If so,
-place it in the repository's top-level directory and extract it there; it will create
-`data/source/`. If the files are supplied individually, place them directly in
-`data/source/`:
+The annual files cover April 2013 through December 2024 (141 months) and
+461,695 locations. Keep private source data read-only and do not commit it.
 
-```text
-data/source/
-  evergreen_locations.parquet
-  evergreen_monthly_2013.parquet
-  evergreen_monthly_2014.parquet
-  evergreen_monthly_2015.parquet
-  evergreen_monthly_2016.parquet
-  evergreen_monthly_2017.parquet
-  evergreen_monthly_2018.parquet
-  evergreen_monthly_2019.parquet
-  evergreen_monthly_2020.parquet
-  evergreen_monthly_2021.parquet
-  evergreen_monthly_2022.parquet
-  evergreen_monthly_2023.parquet
-  evergreen_monthly_2024.parquet
-  SHA256SUMS
-  source_manifest.json
-```
-
-The annual files contain monthly NDVI and land-surface-temperature observations.
-The locations file contains one row per `pixel_id` with its coordinates and its
-full-period count of green months. Together, the annual files cover 461,695
-locations and 141 months, from April 2013 through December 2024.
-
-The repository itself contains a small but real reference dataset:
-
-```text
-data/sample/evergreen_reference_sample.parquet
-```
-
-It contains 5,000 locations and the complete 141-month history of each location.
-It is suitable for learning, testing code, and prototyping. It is not intended for
-final scientific estimates.
-
-The full source files and any recreated outputs are deliberately ignored by Git.
-Do not force-add them.
-
-## Initial setup
-
-Clone the repository, create a Python environment, and install the small set of
-required packages:
+## Setup
 
 ```bash
-git clone https://github.com/tmulumba/greening_predictive.git
-cd greening_predictive
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Obtain the source-data link privately from the project lead and copy the downloaded
-files into `data/source/`. From that directory, verify that the files arrived intact:
+Verify source files against the project checksums before analysis:
 
 ```bash
 cd data/source
@@ -83,184 +46,155 @@ shasum -a 256 -c ../../docs/source_data_checksums.sha256
 cd ../..
 ```
 
-On a system that provides `sha256sum` instead of `shasum`, use:
+## Build the eligible extract and split labels
+
+Run:
 
 ```bash
-cd data/source
-sha256sum -c ../../docs/source_data_checksums.sha256
-cd ../..
+python scripts/recreate_reference_sample.py
 ```
 
-Before doing any work, create a branch:
+The script:
+
+1. Checks source schemas, keys, IDs, dates, and coordinate completeness.
+2. Defines eligibility using April 2013–December 2021 only: at least three
+   non-missing monthly NDVI values strictly greater than 0.2. It also records the
+   number of valid NDVI months in that period.
+3. Keeps every available monthly record from April 2013 through December 2024
+   for eligible locations, including low or missing NDVI and missing LST.
+4. Joins coordinates by `pixel_id` and projects longitude/latitude from EPSG:4326
+   to UTM Zone 40N (EPSG:32640), using longitude first.
+5. Assigns fixed-origin (0, 0) 1-km tiles using
+   `floor(easting_m / 1000)` and `floor(northing_m / 1000)`. It assigns
+   provisional 4-km blocks by grouping each 4-by-4 set of those tiles.
+6. Assigns about 20% of occupied blocks to a spatial-test set with a seeded
+   SHA-256 ranking of block IDs (default seed `42`). Every pixel in a block gets
+   the same assignment. No NDVI or LST outcomes are used to choose the blocks.
+7. Adds calendar roles: 2013–2021 `fit`, 2022 `validation`, and 2023–2024
+   `final_evaluation`. The per-row `analysis_role` clarifies how geographic and
+   calendar roles combine.
+
+The full extract is written to the ignored
+`outputs/evergreen_reference_sample_recreated.parquet`. This is the only output
+file created by the script. Pixel eligibility, coordinates, grid labels, and
+geographic/calendar roles are stored directly in the monthly Parquet; no
+additional label tables or map are generated. No locations or pixel values are
+sampled or averaged by tile.
+
+The same script then validates the Parquet: it checks monthly keys and date
+coverage, eligibility counts, geographic and calendar labels, and coordinate/grid
+calculations. It also compares every selected raw pixel/date/NDVI/LST record
+against the curated annual source Parquet files using streaming hashes, without
+loading the full panel into memory. No separate source NumPy arrays are present
+in this project. No zero-value filter is applied: supplied zero-as-NoData NDVI
+values are already represented as missing in the curated inputs.
+
+`notebooks/week_01_data_extraction.ipynb` runs the combined extraction and validation
+script and inspects the resulting Parquet.
+
+Use the roles carefully: only `development` pixels with `calendar_role=fit` may
+be used for model fitting; development pixels in 2022 are for model choice, and
+development pixels in 2023–2024 are for final later-year evaluation. Do not use
+LST from `spatial_test` blocks for fitting or model choices. Those outcomes are
+reserved for an unseen-area test after choices are frozen; 2023–2024 there also
+supports a later-year plus unseen-area test.
+
+The selected blocks are a seeded random set, not contiguous regions. No exclusion
+buffer is applied because its distance has not been approved. The spatial block
+size, scattered-block design, and buffer should be confirmed with the supervisor
+at the review checkpoint before EDA or treating these labels as a final scientific
+test design.
+
+## Training-data exploration and LST trend
+
+After creating the extract, open and run
+[`notebooks/week_02_training_exploration.ipynb`](notebooks/week_02_training_exploration.ipynb)
+from top to bottom. It contains the training-period coverage, distributions,
+location histories, seasonal relationships, correlations, monthly paired-data
+means, season-adjusted LST trend, and proposed model-comparison plan in one place.
+It reads only development locations from April 2013 through December 2021; 2022
+and 2023–2024 outcomes remain closed.
+
+The notebook saves its figures under `reports/Figs/` and the 105-month trend
+table to `reports/training_monthly_lst_means.csv`. The trend figure has
+season-adjusted NDVI and LST panels with 12-month HAC confidence intervals; the
+raw LST monthly mean and its coverage counts are saved as a separate figure.
+These trends are descriptive, not causal; season adjustment is only for this
+trend exercise.
+
+## Week 3 OLS model analysis
+
+Run [`notebooks/week_03_ols_analysis.ipynb`](notebooks/week_03_ols_analysis.ipynb)
+to select the OLS spatial form using 2022 validation, evaluate paired baseline
+and NDVI models on 2023–2024 development locations, and save the OLS predictions
+and model manifest. These saved outputs are used by Weeks 4, 6, and 7.
+
+## Week 4 XGBoost comparison
+
+After Week 3, run
+[`notebooks/week_04_xgboost_comparison.ipynb`](notebooks/week_04_xgboost_comparison.ipynb)
+to fit the paired XGBoost models on the same training, validation, and test
+periods, compare them with OLS, and save the XGBoost manifest for the spatial
+evaluations.
+
+## Week 5 reserved-location evaluation
+
+After Week 4, run
+[`notebooks/week_05_spatial_holdout.ipynb`](notebooks/week_05_spatial_holdout.ipynb)
+to evaluate the frozen XGBoost models in reserved locations during 2013–2021.
+This is the earlier-period spatial test, separate from the development-area
+2023–2024 evaluation.
+
+## Week 6 robustness checks
+
+After Weeks 3 and 4, run
+[`notebooks/week_06_robustness_checks.ipynb`](notebooks/week_06_robustness_checks.ipynb)
+to check seasonal/year differences, coverage sensitivity, equal-location
+weighting, and a shared-time-trend sensitivity on the paired OLS predictions,
+then repeat the checks for XGBoost. The XGBoost runner verifies its paired test
+keys against OLS and checks the Week 4 metrics before saving separate
+`week6_xgboost_*` outputs. Its elapsed-time input is a feature sensitivity, not
+a linear-trend constraint. The 80% availability screen is exploratory, and
+both bootstrap intervals remain provisional pending supervisor review.
+
+## Week 7 combined test
+
+After model specifications are frozen, run
+[`notebooks/week_07_combined_test.ipynb`](notebooks/week_07_combined_test.ipynb).
+It invokes the reproducible runner below, checks the Week 5 model
+reproduction, and presents the combined 2023–2024 results and figures. The
+runner can also be called directly:
 
 ```bash
-git switch -c intern/sample-recreation
+python scripts/run_week7_combined_test.py
 ```
 
-## Task 1: recreate the reference sample
+The script reconstructs XGBoost from its saved manifest, checks the
+reproduction against the Week 5 results, and writes metrics, predictions,
+block summaries, a manifest, and figures under `reports/spatial_test/`. The
+test covers 2,213,905 paired observations from 99,092 reserved locations in 46
+blocks. Confirm whether anyone previously inspected these outcomes before
+describing them as a confirmatory held-out result.
 
-Write a script named:
+## Explore a pixel
 
-```text
-scripts/recreate_reference_sample.py
-```
-
-The script should build the reference sample from the annual files and the locations
-file. Do not sample individual monthly rows. Select locations once, then keep the
-complete monthly history for every selected location.
-
-### Step 1: inspect the inputs
-
-Before sampling, check the files rather than assuming they are correct:
-
-1. List the columns and storage types in each kind of file.
-2. Confirm that `pixel_id` occurs only once in the locations file.
-3. Confirm that an annual file has no duplicate `pixel_id`–`year`–`month` rows.
-4. Confirm that every annual file refers to the same set of locations.
-5. Record unexpected results instead of silently dropping or changing records.
-
-### Step 2: select exactly 5,000 locations
-
-Use this deterministic procedure so that the same locations are selected on every
-computer:
-
-1. Take the distinct `pixel_id` values from the monthly data.
-2. Write each ID as an ordinary base-10 integer, with no spaces, decimal point,
-   leading zeros, or newline.
-3. Put the exact text `greening-predictive-v1:` immediately before the ID. For
-   example, pixel 123 becomes `greening-predictive-v1:123`.
-4. Encode that text as UTF-8 and calculate its SHA-256 hash.
-5. Sort the locations by that hash, from smallest to largest. Use the numeric
-   `pixel_id` as a tie-breaker.
-6. Take the first 5,000 locations.
-
-Do not use Python's built-in `hash()` function, and do not apply a random sample to
-the 65 million monthly rows. Both approaches can produce the wrong sample.
-
-### Step 3: assemble and join the sample
-
-1. Filter every annual file to the selected locations.
-2. Append the filtered annual files.
-3. Join coordinates from `evergreen_locations.parquet` using `pixel_id`.
-4. Keep missing NDVI or LST measurements as missing—do not drop or fill them.
-5. Confirm that the join does not change the number of monthly rows.
-6. Confirm that every selected location receives longitude and latitude.
-7. Keep the columns in this order:
-
-   ```text
-   pixel_id, year, month, ndvi, lst, lon, lat
-   ```
-
-8. Sort by `pixel_id`, `year`, and `month`.
-9. Write the result to:
-
-   ```text
-   outputs/evergreen_reference_sample_recreated.parquet
-   ```
-
-Here, one row represents one location in one calendar month. The expected result has:
-
-- 5,000 distinct locations;
-- 705,000 rows;
-- 45,000 rows in 2013, because the panel begins in April;
-- 60,000 rows in each year from 2014 through 2024;
-- no duplicate `pixel_id`–`year`–`month` combinations; and
-- no missing coordinates.
-
-The reference-sample manifest in
-`data/sample/reference_sample_manifest.json` contains additional checks. Use these
-checks to find errors; do not change the selection rule merely to force a match.
-
-### Step 4: check the recreation
-
-Run the supplied checker:
+To print one pixel's location details, monthly values, and NDVI/LST extremes:
 
 ```bash
-python scripts/check_recreated_sample.py \
-  outputs/evergreen_reference_sample_recreated.parquet
+python scripts/explore_pixel.py 132028
 ```
 
-The checker compares table contents rather than Parquet file bytes. Two programs can
-write equivalent Parquet tables with different internal metadata or compression.
+Replace `132028` with a `pixel_id` from the eligible labels file or the source
+locations table.
 
-Create `docs/sample_recreation_report.md` and briefly report:
+## Deliverables and interpretation
 
-- how you read and combined the annual files;
-- how you selected locations;
-- how you performed and checked the join;
-- the row, location, duplicate, and missing-value checks;
-- whether your output matched the reference; and
-- any problem or ambiguity you encountered.
+- `docs/sample_recreation_report.md` records extraction methods and validation.
+- `docs/data_dictionary.csv` documents fields, row units, types, ranges,
+  missingness, keys, and joins.
 
-## Task 2: create the data dictionary
-
-Create:
-
-```text
-docs/data_dictionary.csv
-```
-
-The dictionary should contain one row for every field in:
-
-- the annual monthly files;
-- the locations file; and
-- the reference sample.
-
-Use at least these headings:
-
-```text
-file_group
-field
-storage_type
-units_or_crs
-plain_language_definition
-unit_of_observation
-allowed_values_or_range
-missing_value_meaning
-source_or_derivation
-notes_or_caveats
-```
-
-Also document, for each file group:
-
-- what one row represents;
-- its date coverage;
-- its row count and number of unique locations;
-- its primary or candidate key;
-- how it joins to the other files; and
-- the number or percentage of missing values in each field.
-
-Inspect the files and supporting notes before writing definitions. Write in plain
-language that another researcher could understand. Do not guess. If something cannot
-be established, write `To be confirmed` and raise it as a question in the pull request.
-Use `docs/data_background.md` as source material, but independently inspect the files
-for types, ranges, keys, and missingness.
-
-## Important scientific distinction
-
-The supplied “ever-green” universe is retrospective. A location enters it if NDVI was
-greater than 0.2 in at least three months somewhere in the complete April 2013–December
-2024 record. That definition is useful for describing historical analysis support.
-
-It must not be used unchanged to claim that a model generalizes to later years. For a
-later-year test, eligibility must be recalculated using only information available in
-the training period—for example, at least three green months through December 2021.
-Eligible locations must then be frozen before 2022–2024 are evaluated. In the reference
-sample, 4,317 of the 5,000 locations meet that pre-2022 rule; 683 qualify only later.
-
-The eventual project tests predictive improvement and generalization. It does not, by
-itself, establish that NDVI causally changes land-surface temperature.
-
-## What to submit
-
-Open a draft pull request containing:
-
-- `scripts/recreate_reference_sample.py`;
-- any necessary update to `requirements.txt`;
-- `docs/sample_recreation_report.md`;
-- `docs/data_dictionary.csv`; and
-- a short list of unresolved questions, if any.
-
-Do not commit the annual source files, the full locations file, recreated Parquet
-outputs, caches, credentials, access links, or machine-specific absolute paths.
-Before every commit, run `git status` and inspect exactly what is staged.
+Eligibility is based only on the training-period NDVI values through December
+2021. The later records are retained for subsequent validation and evaluation;
+their values do not determine inclusion or split assignment. Monthly observations
+from a pixel are repeated measures, not independent locations. Geographic blocks
+do not guarantee independence, especially without an exclusion buffer.
